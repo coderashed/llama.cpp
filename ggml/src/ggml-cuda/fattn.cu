@@ -491,6 +491,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(BF16, BF16)
 
     FATTN_VEC_CASES_ALL_D(Q2_KVARN, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q2_KVARN, Q4_0)
     FATTN_VEC_CASES_ALL_D(Q2_KVARN, F16)
     FATTN_VEC_CASES_ALL_D(Q2_KVARN, Q2_KVARN)
     FATTN_VEC_CASES_ALL_D(F16,      Q2_KVARN)
