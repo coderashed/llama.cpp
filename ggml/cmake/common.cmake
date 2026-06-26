@@ -107,6 +107,15 @@ function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
         endforeach()
     endforeach()
 
+    # kvarn KV cache types are always compiled, independent of GGML_CUDA_FA_QUANTS:
+    set(FA_KVARN_COMBINATIONS q2_kvarn-q8_0 q2_kvarn-f16 q2_kvarn-q2_kvarn f16-q2_kvarn)
+    foreach (COMBINATION IN LISTS FA_KVARN_COMBINATIONS)
+        string(REPLACE "-" "_" COMBINATION_DEF "${COMBINATION}")
+        string(TOUPPER "GGML_CUDA_FA_${COMBINATION_DEF}" COMBINATION_DEF)
+        add_compile_definitions(${COMBINATION_DEF}=1)
+    endforeach()
+    list(APPEND FA_COMBINATIONS ${FA_KVARN_COMBINATIONS})
+
     message(STATUS "FlashAttention K-V type combinations: ${FA_COMBINATIONS}")
 
     set(SRCS "")

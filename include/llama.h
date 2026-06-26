@@ -397,6 +397,12 @@ extern "C" {
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        // KVarN KV-cache quantization parameters
+        // Only read when type_k or type_v is GGML_TYPE_Q2_KVARN
+        uint32_t kvarn_group_size;      // VarN tile group size (default 128)
+        uint32_t kvarn_sink_tokens;     // First N tokens stored as FP16 (default 128)
+        uint32_t kvarn_recent_tokens;   // Last N tokens stored as FP16 (default 128)
+        uint32_t kvarn_varn_iterations; // VarN iteration count (default 8)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

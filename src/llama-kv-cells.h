@@ -10,6 +10,12 @@
 #include <set>
 #include <vector>
 
+enum kvarn_region {
+    KVARN_REGION_SINK   = 0,
+    KVARN_REGION_BODY   = 1,
+    KVARN_REGION_RECENT = 2,
+};
+
 struct llama_kv_cell_ext {
     // 2D spatial positions, typically used for M-RoPE
     llama_pos x = 0;
@@ -18,6 +24,9 @@ struct llama_kv_cell_ext {
     // when tok = LLAMA_TOKEN_NULL when the cell is produced by embedding input (i.e. multimodal)
     // use case: n-gram embeddings hash
     llama_token tok = LLAMA_TOKEN_NULL;
+
+    // three-region cache layout region (sink/body/recent)
+    kvarn_region region = KVARN_REGION_SINK;
 
     // return true if the current 2D spatial position is greater than other
     bool is_2d_gt(llama_pos ox, llama_pos oy) const {
