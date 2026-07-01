@@ -2455,6 +2455,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    // Headroom for the Phase B/D KVarN per-channel K reconstruction + VarN op
+    // (KVARN_FAITHFUL/03,04): a handful of nodes per layer when the env flags are on.
+    res += 64u*model.hparams.n_layer();
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
