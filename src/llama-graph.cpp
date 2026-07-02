@@ -3107,6 +3107,13 @@ ggml_tensor * llm_graph_context::build_attn(
             }
         }
 
+        // Item 07 (KVARN_FAITHFUL): analogous per-token V region write.
+        if (mctx_cur->type_v() == GGML_TYPE_Q2_KVARN) {
+            for (ggml_tensor * w : mctx_cur->cpy_v_regions(ctx0, v_cur, il)) {
+                ggml_build_forward_expand(gf, w);
+            }
+        }
+
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
     }
