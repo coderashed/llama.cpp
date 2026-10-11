@@ -27,6 +27,7 @@
 #  include <array>
 #  include <cerrno>
 #  include <chrono>
+#  include <vector>
 #  include <time.h>
 #  ifndef _WIN32
 #    include <poll.h>
@@ -83,6 +84,10 @@ struct rdma_conn {
 
     uint32_t        max_inline = 0;
 
+    // regions registered by rdma_reg; freed with the connection
+    std::vector<struct ibv_mr *> user_mrs;
+    int             writes_pending = 0;
+
     uint8_t * rx_slot(int i) const {
         return static_cast<uint8_t *>(rx_buf) + static_cast<size_t>(i) * RDMA_CHUNK;
     }
@@ -100,6 +105,7 @@ struct rdma_conn {
     }
 
     ~rdma_conn() {
+        for (auto * mr : user_mrs) ibv_dereg_mr(mr);
         if (tx_mr) ibv_dereg_mr(tx_mr);
         if (rx_mr) ibv_dereg_mr(rx_mr);
         free(tx_buf);
@@ -156,6 +162,10 @@ struct socket_t::impl {
     bool rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid);
     bool rdma_poll(struct ibv_cq * cq, struct ibv_wc * wc);
     bool rdma_wait_event();
+    bool rdma_reg(void * ptr, size_t size, uint64_t & addr, uint32_t & rkey);
+    bool rdma_write_imm(const void * src, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm);
+    bool rdma_wait_sent();
+    bool rdma_wait_imm(uint32_t & imm);
 
     std::unique_ptr<rdma_conn> rdma;
     rdma_local_info            rdma_local = {};
@@ -493,6 +503,8 @@ bool socket_t::impl::rdma_poll(struct ibv_cq * cq, struct ibv_wc * wc) {
 
 bool socket_t::impl::rdma_send(const void * data, size_t size) {
     rdma_conn * c = rdma.get();
+    // reap open writes first, so each completion below is our own
+    if (!rdma_wait_sent()) return false;
     const uint8_t * src = (const uint8_t *)data;
     size_t rem = size;
     while (rem > 0) {
@@ -549,6 +561,77 @@ bool socket_t::impl::rdma_recv(void * data, size_t size) {
         }
     }
     return true;
+}
+
+bool socket_t::impl::rdma_reg(void * ptr, size_t size, uint64_t & addr, uint32_t & rkey) {
+    rdma_conn * c = rdma.get();
+    struct ibv_mr * mr = ibv_reg_mr(c->pd, ptr, size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (!mr) {
+        GGML_LOG_ERROR("RDMA reg_mr failed for %zu bytes (errno=%d)\n", size, errno);
+        return false;
+    }
+    c->user_mrs.push_back(mr);
+    addr = (uint64_t)(uintptr_t)ptr;
+    rkey = mr->rkey;
+    return true;
+}
+
+bool socket_t::impl::rdma_write_imm(const void * src, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm) {
+    rdma_conn * c = rdma.get();
+    // find the registered region that holds src
+    struct ibv_mr * mr = nullptr;
+    for (auto * m : c->user_mrs) {
+        const uint8_t * b = (const uint8_t *)m->addr;
+        if ((const uint8_t *)src >= b && (const uint8_t *)src + size <= b + m->length) {
+            mr = m;
+            break;
+        }
+    }
+    if (!mr) return false;
+
+    struct ibv_sge sge = {};
+    sge.addr   = (uintptr_t)src;
+    sge.length = (uint32_t)size;
+    sge.lkey   = mr->lkey;
+    struct ibv_send_wr wr = {}, * bad = nullptr;
+    wr.opcode              = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.sg_list             = &sge;
+    wr.num_sge             = 1;
+    wr.send_flags          = IBV_SEND_SIGNALED;
+    wr.imm_data            = htonl(imm);
+    wr.wr.rdma.remote_addr = remote_addr;
+    wr.wr.rdma.rkey        = rkey;
+    if (size <= c->max_inline) {
+        wr.send_flags |= IBV_SEND_INLINE;
+    }
+    if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
+    c->last_active = std::chrono::steady_clock::now();
+    c->writes_pending++;
+    return true;
+}
+
+bool socket_t::impl::rdma_wait_sent() {
+    rdma_conn * c = rdma.get();
+    while (c->writes_pending > 0) {
+        struct ibv_wc wc;
+        if (!rdma_poll(c->scq, &wc)) return false;
+        c->writes_pending--;
+    }
+    return true;
+}
+
+bool socket_t::impl::rdma_wait_imm(uint32_t & imm) {
+    rdma_conn * c = rdma.get();
+    // a write lands only between whole messages
+    if (c->reasm.has_pending()) return false;
+    struct ibv_wc wc;
+    if (!rdma_poll(c->rcq, &wc)) return false;
+    if (wc.opcode != IBV_WC_RECV_RDMA_WITH_IMM) {
+        GGML_LOG_ERROR("RDMA wait_imm: unexpected opcode %d\n", wc.opcode);
+        return false;
+    }
+    imm = ntohl(wc.imm_data);
+    return c->post_rx((int)wc.wr_id);
 }
 
 #endif // !GGML_RPC_RDMA_APPLE (Linux RC transport)
@@ -689,6 +772,34 @@ bool socket_t::recv_data(void * data, size_t size) {
 bool socket_t::flush() {
     return pimpl->flush();
 }
+
+#if defined(GGML_RPC_RDMA) && !defined(GGML_RPC_RDMA_APPLE)
+bool socket_t::rdma_ready() const {
+    return pimpl->use_rdma && pimpl->rdma != nullptr;
+}
+
+bool socket_t::rdma_reg(void * ptr, size_t size, uint64_t & addr, uint32_t & rkey) {
+    return rdma_ready() && pimpl->rdma_reg(ptr, size, addr, rkey);
+}
+
+bool socket_t::rdma_write_imm(const void * src, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm) {
+    return rdma_ready() && pimpl->rdma_write_imm(src, size, remote_addr, rkey, imm);
+}
+
+bool socket_t::rdma_wait_sent() {
+    return rdma_ready() && pimpl->rdma_wait_sent();
+}
+
+bool socket_t::rdma_wait_imm(uint32_t & imm) {
+    return rdma_ready() && pimpl->rdma_wait_imm(imm);
+}
+#else
+bool socket_t::rdma_ready() const { return false; }
+bool socket_t::rdma_reg(void *, size_t, uint64_t &, uint32_t &) { return false; }
+bool socket_t::rdma_write_imm(const void *, size_t, uint64_t, uint32_t, uint32_t) { return false; }
+bool socket_t::rdma_wait_sent() { return false; }
+bool socket_t::rdma_wait_imm(uint32_t &) { return false; }
+#endif
 
 void socket_t::get_caps(uint8_t * local_caps) {
     return pimpl->get_caps(local_caps);

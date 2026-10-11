@@ -395,7 +395,7 @@ static inline void rpc_cpu_relax() {
 // Performs HELLO handshake with transport auto-negotiation.
 // Advertises local capabilities via conn_caps; if the server responds with
 // matching capabilities, the socket is upgraded transparently.
-static bool negotiate_hello(const std::shared_ptr<socket_t> & sock) {
+static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint32_t & server_minor) {
     rpc_msg_hello_req request = {};
     rpc_msg_hello_rsp response = {};
 
@@ -410,6 +410,7 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock) {
         return false;
     }
 
+    server_minor = response.minor;
     sock->update_caps(response.conn_caps);
     return true;
 }
@@ -482,6 +483,9 @@ public:
     void busy_spin_acquire();
     void busy_spin_release();
     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+
+    // protocol minor version the server reported in HELLO
+    uint32_t server_minor = 0;
 
     void start(const std::string & endpoint);
     void work();
@@ -622,7 +626,7 @@ void rpc_dispatcher::start(const std::string & endpoint) {
     if (sock == nullptr) {
         GGML_ABORT("Failed to connect to %s\n", endpoint.c_str());
     }
-    if (!negotiate_hello(sock)) {
+    if (!negotiate_hello(sock, server_minor)) {
         GGML_ABORT("RPC handshake failed for %s\n", endpoint.c_str());
     }
     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
@@ -1363,6 +1367,14 @@ private:
 
     // pairwise allreduce over a direct connection to the peer server
     struct comm_state {
+        // zero-copy path: host-visible buffer [send0|send1|recv0|recv1], each zc_cap bytes,
+        // registered for RDMA. The peer writes its partial into our recv slot directly.
+        // Declared before peer, so the RDMA registration is released first.
+        ggml_backend_buffer_ptr zc_buf;
+        size_t                  zc_cap  = 0;     // 0: zero-copy path is off
+        uint64_t                zc_peer_addr = 0;
+        uint32_t                zc_peer_rkey = 0;
+        uint32_t                zc_seq  = 0;
         socket_ptr              peer;
         uint32_t                rank = 0;
         uint32_t                world = 0;
@@ -1378,6 +1390,9 @@ private:
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
     std::vector<comm_state> comm_states;
+
+    bool comm_zc_setup(comm_state & state, ggml_backend_t backend);
+    bool comm_zc_exchange(comm_state & state, ggml_backend_t backend, ggml_context * ctx, ggml_tensor * t_dst);
 };
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
@@ -2125,6 +2140,120 @@ void rpc_server::sync_all_backends() {
     }
 }
 
+// Zero-copy allreduce: per slot size of the registered send and recv regions.
+// Larger partials (prompt batches) use the copy path.
+static constexpr size_t COMM_ZC_CAP = 256 * 1024;
+
+struct comm_zc_offer {
+    uint64_t addr;  // base of the offered region, 0 = no offer
+    uint32_t rkey;
+    uint32_t cap;   // slot size
+};
+
+// Runs on both ranks once the comm link is up. On an RDMA link each side
+// offers a registered host-visible region. The path is on only when both
+// sides offer one with the same slot size.
+bool rpc_server::comm_zc_setup(comm_state & state, ggml_backend_t backend) {
+    if (!state.peer->rdma_ready()) {
+        // TCP link: the peer also skips this step
+        return true;
+    }
+    comm_zc_offer local = {};
+    if (std::getenv("GGML_RPC_NO_ZC") == nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (buft == nullptr && dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_get_default_buffer_type(backend);
+        }
+        if (buft != nullptr) {
+            state.zc_buf.reset(ggml_backend_buft_alloc_buffer(buft, 4*COMM_ZC_CAP));
+        }
+        uint64_t addr = 0;
+        uint32_t rkey = 0;
+        if (state.zc_buf &&
+            state.peer->rdma_reg(ggml_backend_buffer_get_base(state.zc_buf.get()), 4*COMM_ZC_CAP, addr, rkey)) {
+            local.addr = addr;
+            local.rkey = rkey;
+            local.cap  = (uint32_t) COMM_ZC_CAP;
+        }
+    }
+    comm_zc_offer remote = {};
+    const bool ok = state.rank == 0
+        ? state.peer->send_data(&local, sizeof(local)) && state.peer->flush() &&
+          state.peer->recv_data(&remote, sizeof(remote))
+        : state.peer->recv_data(&remote, sizeof(remote)) &&
+          state.peer->send_data(&local, sizeof(local)) && state.peer->flush();
+    if (!ok) {
+        return false;
+    }
+    if (local.addr != 0 && remote.addr != 0 && remote.cap == local.cap) {
+        state.zc_cap       = local.cap;
+        state.zc_peer_addr = remote.addr;
+        state.zc_peer_rkey = remote.rkey;
+    }
+    return true;
+}
+
+// Zero-copy exchange of one partial. Slots alternate between calls.
+// Reuse is safe: the peer writes slot s again only after our next write,
+// and we post that write only after the backend sync that ends our ADD.
+bool rpc_server::comm_zc_exchange(comm_state & state, ggml_backend_t backend, ggml_context * ctx, ggml_tensor * t_dst) {
+    const size_t   nbytes = ggml_nbytes(t_dst);
+    const uint32_t seq    = state.zc_seq++;
+    const size_t   slot   = seq & 1;
+    char * base = (char *) ggml_backend_buffer_get_base(state.zc_buf.get());
+
+    auto zc_tensor = [&](size_t offset) {
+        ggml_tensor * t = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+        t->buffer = state.zc_buf.get();
+        t->data   = base + offset;
+        return t;
+    };
+    auto run = [&](ggml_tensor * node) {
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 1, false);
+        graph->nodes[0] = node;
+        graph->n_nodes  = 1;
+        ggml_status status = ggml_backend_graph_compute_async(backend, graph);
+        GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    };
+
+    ggml_tensor * t_send = zc_tensor(slot*state.zc_cap);
+    ggml_tensor * t_recv = zc_tensor((2 + slot)*state.zc_cap);
+
+    // the copy runs on the device stream after the subgraph that made the partial
+    ggml_tensor * t_cpy = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+    t_cpy->op     = GGML_OP_CPY;
+    t_cpy->src[0] = t_dst;
+    t_cpy->src[1] = t_send;
+    t_cpy->buffer = t_send->buffer;
+    t_cpy->data   = t_send->data;
+    t_cpy->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    run(t_cpy);
+    ggml_backend_synchronize(backend);
+
+    // both ranks write at once, no send/recv order is needed
+    uint32_t imm = 0;
+    if (!state.peer->rdma_write_imm(t_send->data, nbytes, state.zc_peer_addr + (2 + slot)*state.zc_cap,
+                                    state.zc_peer_rkey, seq) ||
+        !state.peer->rdma_wait_imm(imm) || !state.peer->rdma_wait_sent()) {
+        return false;
+    }
+    if (imm != seq) {
+        GGML_LOG_ERROR("[%s] sequence mismatch: got %u, want %u\n", __func__, imm, seq);
+        return false;
+    }
+
+    ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+    t_red->op     = GGML_OP_ADD;
+    t_red->src[0] = t_dst;
+    t_red->src[1] = t_recv;
+    t_red->buffer = t_dst->buffer;
+    t_red->data   = t_dst->data;
+    t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    run(t_red);
+    return true;
+}
+
 // The comm link between two servers uses the same caps negotiation as the client HELLO,
 // so it gets the same transport upgrades (e.g. RDMA).
 bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
@@ -2182,7 +2311,12 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     }
     state.rank  = request.rank;
     state.world = request.world;
-    GGML_LOG_INFO("[%s] device %u joined pairwise comm as rank %u\n", __func__, request.device, request.rank);
+    if (!comm_zc_setup(state, backends[request.device])) {
+        state.peer = nullptr;
+        return true;
+    }
+    GGML_LOG_INFO("[%s] device %u joined pairwise comm as rank %u (zero-copy %s)\n", __func__,
+                  request.device, request.rank, state.zc_cap ? "on" : "off");
     response.ok = 1;
     return true;
 }
@@ -2216,6 +2350,9 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
     const int64_t ne     = ggml_nelements(t_dst);
     if (nbytes == 0) {
         return true;
+    }
+    if (state.zc_cap != 0 && nbytes <= state.zc_cap) {
+        return comm_zc_exchange(state, backend, ctx, t_dst);
     }
     // reduce large partials in bf16 to halve the wire bytes; small (decode-sized) ones
     // stay f32 since the extra casts and sync cost more than the bytes saved
@@ -2312,6 +2449,8 @@ bool rpc_server::comm_free(const rpc_msg_comm_free_req & request) {
     if (request.device >= backends.size()) {
         return false;
     }
+    // close the link first: it holds the RDMA registration of zc_buf
+    comm_states[request.device].peer = nullptr;
     comm_states[request.device] = comm_state();
     return true;
 }
@@ -2906,6 +3045,13 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
             return nullptr;
         }
         ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *) backends[i]->context;
+        // COMM_INIT has the servers talk to each other; a server of another
+        // minor version may not speak the same link setup and would hang
+        if (rpc_ctx->dispatcher->server_minor != RPC_PROTO_MINOR_VERSION) {
+            GGML_LOG_WARN("%s: server %s has protocol minor %u, need %d - pairwise comm off\n", __func__,
+                          rpc_ctx->endpoint.c_str(), rpc_ctx->dispatcher->server_minor, RPC_PROTO_MINOR_VERSION);
+            return nullptr;
+        }
         // one rank per endpoint: a server processes its socket sequentially, so a second
         // COMM_INIT on the same connection would deadlock behind the first
         for (const auto & rank : ranks) {

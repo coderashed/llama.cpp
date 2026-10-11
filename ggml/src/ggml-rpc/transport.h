@@ -22,6 +22,17 @@ struct socket_t {
 
     socket_ptr accept();
 
+    // One-sided RDMA on a live RDMA link (Linux RC only).
+    // rdma_reg registers host memory for local read and remote write.
+    // rdma_write_imm writes into a peer region and raises one recv
+    // completion there that carries imm. The send completion is not
+    // waited for; call rdma_wait_sent before the source is reused.
+    bool rdma_ready() const;
+    bool rdma_reg(void * ptr, size_t size, uint64_t & addr, uint32_t & rkey);
+    bool rdma_write_imm(const void * src, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm);
+    bool rdma_wait_sent();
+    bool rdma_wait_imm(uint32_t & imm);
+
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
 
