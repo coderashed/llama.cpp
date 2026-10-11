@@ -55,6 +55,10 @@ using rdma_gid_t = std::array<uint8_t, RDMA_GID_SIZE>;
 
 #if defined(GGML_RPC_RDMA) && !defined(GGML_RPC_RDMA_APPLE)
 static constexpr size_t RDMA_CHUNK    = 256 * 1024;   // 256 KiB per send/recv (fits default 8 MiB memlock)
+#define RX_REASSEMBLER_CHUNK (256 * 1024)
+#include "rdma_reassembler.h"
+#include "rdma_link_params.h"
+static_assert(RX_REASSEMBLER_CHUNK == RDMA_CHUNK, "reassembler cap must match RDMA_CHUNK");
 static constexpr int    RDMA_RX_DEPTH = 24;            // pre-posted recv ring: 24 × 256 KiB = 6 MiB
 // keep polling the CQ for this long after the last activity, then sleep until the next completion
 static constexpr auto   RDMA_SPIN_TIME = std::chrono::milliseconds(100);
@@ -75,6 +79,7 @@ struct rdma_conn {
     void          * rx_buf = nullptr; // RDMA_RX_DEPTH × RDMA_CHUNK contiguous
     struct ibv_mr * rx_mr  = nullptr;
     int             rx_head = 0;
+    rx_reassembler  reasm;          // bounds frame copies to the requested size
 
     uint32_t        max_inline = 0;
 
@@ -350,6 +355,15 @@ bool socket_t::impl::rdma_probe() {
 // Phase 2: Given remote QPN/PSN/GID, transition QP: RESET->INIT->pre-post->RTR->RTS.
 // On success, the connection is live and ready for rdma_send/rdma_recv.
 bool socket_t::impl::rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid) {
+    // the remote MTU rides in the top byte of the PSN field; 0 = old peer
+    enum ibv_mtu mtu = (enum ibv_mtu)rdma_mtu_min(rdma_local.path_mtu, rdma_psn_mtu(remote_psn));
+    uint32_t rq_psn  = rdma_psn_base(remote_psn);
+
+    const char * hl_env = std::getenv("GGML_RDMA_HL");
+    const char * tc_env = std::getenv("GGML_RDMA_TC");
+    uint8_t hop_limit    = hl_env ? (uint8_t)atoi(hl_env) : 64;
+    uint8_t traffic_class = tc_env ? (uint8_t)atoi(tc_env) : 0;
+
     // RESET -> INIT
     {
         struct ibv_qp_attr a = {};
@@ -371,14 +385,15 @@ bool socket_t::impl::rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, con
     {
         struct ibv_qp_attr a = {};
         a.qp_state           = IBV_QPS_RTR;
-        a.path_mtu           = rdma_local.path_mtu;
+        a.path_mtu           = mtu;
         a.dest_qp_num        = remote_qpn;
-        a.rq_psn             = remote_psn;
+        a.rq_psn             = rq_psn;
         a.max_dest_rd_atomic = 1;
         a.min_rnr_timer      = 1;
         a.ah_attr.is_global  = 1;
         memcpy(&a.ah_attr.grh.dgid, remote_gid, RDMA_GID_SIZE);
-        a.ah_attr.grh.hop_limit  = 1;
+        a.ah_attr.grh.hop_limit     = hop_limit;
+        a.ah_attr.grh.traffic_class = traffic_class;
         a.ah_attr.grh.sgid_index = rdma_local.gid_idx;
         a.ah_attr.dlid       = 0;
         a.ah_attr.port_num   = rdma_local.ib_port;
@@ -407,8 +422,8 @@ bool socket_t::impl::rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, con
 
     rdma->last_active = std::chrono::steady_clock::now();
 
-    GGML_LOG_INFO("RDMA activated: qpn=%u->%u mtu=%d rx_depth=%d\n",
-                  rdma_local.qpn, remote_qpn, 128 << rdma_local.path_mtu, RDMA_RX_DEPTH);
+    GGML_LOG_INFO("RDMA activated: qpn=%u->%u mtu=%d hop=%u tc=%u rx_depth=%d\n",
+                  rdma_local.qpn, remote_qpn, 128 << mtu, hop_limit, traffic_class, RDMA_RX_DEPTH);
     return true;
 }
 
@@ -517,17 +532,21 @@ bool socket_t::impl::rdma_recv(void * data, size_t size) {
     uint8_t * dst = (uint8_t *)data;
     size_t rem = size;
     while (rem > 0) {
-        struct ibv_wc wc;
-        if (!rdma_poll(c->rcq, &wc)) return false;
-
-        int slot = (int)wc.wr_id;
-        size_t got = wc.byte_len;
-        memcpy(dst, c->rx_slot(slot), got);
-
-        if (!c->post_rx(slot)) return false;
-
-        dst += got;
-        rem -= got;
+        if (!c->reasm.has_pending()) {
+            struct ibv_wc wc;
+            if (!rdma_poll(c->rcq, &wc)) return false;
+            if (!c->reasm.set_frame((int)wc.wr_id, wc.byte_len)) {
+                GGML_LOG_ERROR("RDMA recv: bad frame len %u\n", wc.byte_len);
+                return false;
+            }
+        }
+        int slot = c->reasm.pending_slot();
+        size_t n = c->reasm.drain(c->rx_slot(slot), dst, rem);
+        dst += n;
+        rem -= n;
+        if (c->reasm.frame_done() && !c->post_rx(c->reasm.take_slot())) {
+            return false;
+        }
     }
     return true;
 }
@@ -604,7 +623,7 @@ void socket_t::impl::get_caps(uint8_t * local_caps) {
     if (rdma_probe()) {
         rdma_caps rc = {};
         rc.qpn = rdma_local.qpn;
-        rc.psn = rdma_local.psn;
+        rc.psn = rdma_psn_pack(rdma_local.psn, rdma_local.path_mtu);
         memcpy(rc.gid, rdma_local.gid, RDMA_GID_SIZE);
         memcpy(local_caps, &rc, sizeof(rc));
     } else {

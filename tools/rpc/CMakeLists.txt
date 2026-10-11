@@ -13,6 +13,16 @@ if (LLAMA_BUILD_TESTS AND UNIX AND NOT GGML_BACKEND_DL)
             $<TARGET_FILE:ggml-rpc-server>
             $<TARGET_FILE:test-rpc-multi-server>)
     set_property(TEST test-rpc-multi-server PROPERTY LABELS main)
+
+    add_executable(test-rpc-rx-reassembly ${PROJECT_SOURCE_DIR}/tests/test-rpc-rx-reassembly.cpp)
+    target_include_directories(test-rpc-rx-reassembly PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    add_test(NAME test-rpc-rx-reassembly COMMAND test-rpc-rx-reassembly)
+    set_property(TEST test-rpc-rx-reassembly PROPERTY LABELS main)
+
+    add_executable(test-rpc-link-params ${PROJECT_SOURCE_DIR}/tests/test-rpc-link-params.cpp)
+    target_include_directories(test-rpc-link-params PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    add_test(NAME test-rpc-link-params COMMAND test-rpc-link-params)
+    set_property(TEST test-rpc-link-params PROPERTY LABELS main)
 endif()
 
 if(LLAMA_TOOLS_INSTALL)
