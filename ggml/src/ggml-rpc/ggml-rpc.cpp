@@ -1115,7 +1115,12 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
-static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
+// Only the nodes of the graph run on the server. A tensor that is not a node
+// is only read there, so it goes as a leaf: its sources are not sent and its
+// src ids are zero. Without this, a split graph whose inputs still link to
+// earlier splits (e.g. tensor parallel) carries the whole upstream graph.
+static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors,
+                       std::unordered_set<ggml_tensor*> & visited, const std::unordered_set<const ggml_tensor*> & nodes) {
     if (tensor == nullptr) {
         return;
     }
@@ -1123,11 +1128,17 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
         return;
     }
     visited.insert(tensor);
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
+    const bool is_node = nodes.count(tensor) > 0;
+    if (is_node) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited, nodes);
+        }
     }
-    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
+    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited, nodes);
     rpc_tensor result = serialize_tensor(tensor, dispatcher);
+    if (!is_node) {
+        memset(result.src, 0, sizeof(result.src));
+    }
     const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
     if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
         result.use_count = cgraph->use_counts[hash_pos];
@@ -1139,8 +1150,9 @@ static uint8_t * serialize_graph(uint32_t device, const ggml_cgraph * cgraph, co
     uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
+    std::unordered_set<const ggml_tensor*> nodes(cgraph->nodes, cgraph->nodes + n_nodes);
     for (uint32_t i = 0; i < n_nodes; i++) {
-        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited, nodes);
     }
     // serialization format:
     // | device (4 bytes) | uid (8 bytes) | n_nodes (4 bytes) | nodes (n_nodes * sizeof(uint64_t) | n_tensors (4 bytes) | tensors (n_tensors * sizeof(rpc_tensor)) |
