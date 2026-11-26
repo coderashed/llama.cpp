@@ -1416,6 +1416,7 @@ struct llm_graph_context {
     //
     // sampling (backend sampling)
     //
+    void build_logits() const;
 
     void build_sampling() const;
 
